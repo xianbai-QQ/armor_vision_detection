@@ -83,8 +83,10 @@ struct PoseResult
     std::string failure_reason;                  // 失败时的一句话说明
 };
 
-// 对一块装甲板的四个图像角点（左上/右上/右下/左下，原图像素坐标）调用 solvePnP。
-// 失败（点序异常、solvePnP 返回 false、结果非有限值）时返回 valid=false，
+// 对一块装甲板的四个图像角点（左上/右上/右下/左下，原图像素坐标）解位姿：
+// 先用 K、D 把角点显式去畸变到理想针孔像面（输出仍是像素），再用闭式平面解法
+// SOLVEPNP_IPPE 求解（不迭代、不需要初值），两个镜像候选按理想像面重投影误差择优。
+// 失败（去畸变出现非有限值、无可用候选、结果非有限值）时返回 valid=false，
 // 其它字段保持默认值，调用方不得读取。
 PoseResult SolveArmorPose(const std::array<cv::Point2f, kArmorCornerCount>& corners,
                           const CameraIntrinsics& camera,

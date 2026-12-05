@@ -216,7 +216,7 @@ ValidationStats RunValidation(const ValidationOptions& options)
     // 3. 规则
     md << "\n## 三、结果可信度判断规则\n\n";
     md << "一条位姿被记为**可记录**，必须同时满足：\n\n";
-    md << "1. `pnp_valid = 1`（solvePnP 返回 true，且 rvec/tvec/R 全为有限值）；\n";
+    md << "1. `pnp_valid = 1`（去畸变后的角点有限、PnP 至少给出一个可用候选，且 rvec/tvec/R 全为有限值）；\n";
     md << "2. `tz > 0`（装甲板在相机前方，否则一定是点序/单位/参数错了）；\n";
     md << "3. `reprojection_error_px <= " << F(options.suspicious_reproj_px, 1)
        << " px`（四角点平均像素误差，见下）。\n\n";

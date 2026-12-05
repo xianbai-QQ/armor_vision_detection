@@ -177,30 +177,87 @@ PoseResult SolveArmorPose(const std::array<cv::Point2f, 4>& corners,
         return result;
     }
 
-    cv::Vec3d rvec;
-    cv::Vec3d tvec;
-    // 原图角点 + 原畸变系数一起传：畸变由 OpenCV 在解算时处理，
-    // 不要再先 undistortPoints 一遍，否则等于把畸变算两次。
-    const bool solved = cv::solvePnP(object, image, camera.K, camera.D,
-                                     rvec, tvec, false, cv::SOLVEPNP_ITERATIVE);
-    if (!solved)
+    // 显式去畸变：先把四个角点还原成「理想针孔」下的像素坐标，再解位姿。
+    // undistortPoints 默认输出归一化坐标 (X/Z, Y/Z)；这里把 P 传成 K，
+    // 让输出仍是像素，后面的重投影误差、可疑阈值都保持像素量纲。
+    // 这一步之后 D 不再参与求解：畸变只在这里算一次。
+    std::vector<cv::Point2d> undistorted;
+    cv::undistortPoints(image, undistorted, camera.K, camera.D, cv::noArray(), camera.K);
+    if (undistorted.size() != static_cast<std::size_t>(kArmorCornerCount))
     {
-        result.failure_reason = "solvePnP 返回 false";
+        result.failure_reason = "undistortPoints 输出点数异常";
+        return result;
+    }
+    for (const cv::Point2d& p : undistorted)
+    {
+        // 畸变模型是多项式反解，画面最外圈可能病态，非有限值直接拒绝。
+        if (!std::isfinite(p.x) || !std::isfinite(p.y))
+        {
+            result.failure_reason = "去畸变后的角点包含非有限数值";
+            return result;
+        }
+    }
+
+    // 角点已经在理想像面上，求解时不再传 D；四点共面，用闭式的平面解法 IPPE
+    // （不需要初值、不迭代）。平面 PnP 会给出两个镜像候选，按理想像面上的
+    // 重投影误差挑一个。
+    std::vector<cv::Mat> rvecs;
+    std::vector<cv::Mat> tvecs;
+    const int solution_count = cv::solvePnPGeneric(object, undistorted, camera.K, cv::noArray(),
+                                                   rvecs, tvecs, false, cv::SOLVEPNP_IPPE);
+    if (solution_count <= 0)
+    {
+        result.failure_reason = "solvePnP(IPPE) 无解";
         return result;
     }
 
-    // solvePnP 返回 true 也可能给出 NaN（数值病态），必须再查一次。
-    cv::Mat rvec_mat(rvec);
-    cv::Mat tvec_mat(tvec);
-    if (!AllFinite(rvec_mat) || !AllFinite(tvec_mat))
+    int best = -1;
+    double best_error = 0.0;
+    for (int i = 0; i < solution_count; ++i)
     {
-        result.failure_reason = "solvePnP 结果包含非有限数值";
+        if (!AllFinite(rvecs[i]) || !AllFinite(tvecs[i]))
+        {
+            continue;
+        }
+        std::vector<cv::Point2d> candidate;
+        cv::projectPoints(object, rvecs[i], tvecs[i], camera.K, cv::noArray(), candidate);
+        if (candidate.size() != static_cast<std::size_t>(kArmorCornerCount))
+        {
+            continue;
+        }
+        double sum = 0.0;
+        for (int k = 0; k < kArmorCornerCount; ++k)
+        {
+            sum += std::hypot(candidate[k].x - undistorted[k].x,
+                              candidate[k].y - undistorted[k].y);
+        }
+        const double mean_error = sum / kArmorCornerCount;
+        if (!std::isfinite(mean_error))
+        {
+            continue;
+        }
+        if (best < 0 || mean_error < best_error)
+        {
+            best = i;
+            best_error = mean_error;
+        }
+    }
+    if (best < 0)
+    {
+        result.failure_reason = "所有 PnP 候选解都不可用";
         return result;
     }
+
+    const double* rv = rvecs[best].ptr<double>();
+    const double* tv = tvecs[best].ptr<double>();
+    const cv::Vec3d rvec(rv[0], rv[1], rv[2]);
+    const cv::Vec3d tvec(tv[0], tv[1], tv[2]);
 
     cv::Mat rotation;
-    cv::Rodrigues(rvec_mat, rotation);
+    cv::Rodrigues(cv::Mat(rvec), rotation);
 
+    // 自检投影仍用真实相机模型（带 D）：把解出的位姿投回原图，和检测到的
+    // 原始角点比，这个误差才代表「位姿是否解释了观测」。
     std::vector<cv::Point2d> projected;
     cv::projectPoints(object, rvec, tvec, camera.K, camera.D, projected);
     if (projected.size() != static_cast<std::size_t>(kArmorCornerCount))

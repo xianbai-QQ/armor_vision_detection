@@ -70,3 +70,55 @@
 
 - SaveImage
 - ColorName
+
+---
+
+## 装甲板识别的具体实现
+
+### 1.灯条识别
+
+1. 定义外轮廓存储数组`std::vector<std::vector<cv::Point>> contours;`
+2. 在mask图里和查找所有外轮廓`cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);`
+3. 经过四层筛选，筛选出灯条，
+```C++
+    for (const auto& contour : contours)
+    {
+        // 2. 面积：太小的当噪点，太大的当背景结构
+        const double area = cv::contourArea(contour);
+        if (area < params.min_light_area || area > params.max_light_area)
+        {
+            continue;
+        }
+
+        // 3. 长宽比：灯条是细长的
+        const cv::RotatedRect rect = cv::minAreaRect(contour);
+        const float long_side = std::max(rect.size.width, rect.size.height);
+        const float short_side = std::min(rect.size.width, rect.size.height);
+        if (short_side < 1.0f)
+        {
+            continue;
+        }
+
+        const float aspect = long_side / short_side;
+        if (aspect < params.min_light_aspect || aspect > params.max_light_aspect)
+        {
+            continue;
+        }
+
+        // 4. 方向：灯条在图像里是竖着的，所以外接框的高度必须大于宽度
+        const cv::Rect bbox = cv::boundingRect(contour);
+        if (bbox.height <= bbox.width)
+        {
+            continue;
+        }
+
+        LightBar bar;
+        bar.rect = rect;
+        bar.center = rect.center;
+        bar.length = long_side;
+        bar.width = short_side;
+        bar.angle = TiltDegrees(rect);
+        bar.color = color;
+        bars.push_back(bar);
+    }
+```

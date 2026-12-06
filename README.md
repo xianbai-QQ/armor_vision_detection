@@ -21,6 +21,7 @@
 | --- | --- |
 | 系统 | Ubuntu 22.04 |
 | OpenCV | 4.5.4（`sudo apt install libopencv-dev`） |
+| yaml-cpp | 0.7（`sudo apt install libyaml-cpp-dev`，参数文件用） |
 | CMake | 3.22 |
 | 编译器 | g++ 11，C++17 |
 
@@ -45,9 +46,14 @@ mkdir -p build && cd build && cmake .. && make && cd ..
 
 # 第二阶段：粗略深度核对 + 单因素敏感性分析
 ./build/armor_vision_detect --validate outpost.avi
+
+# 从 YAML 参数文件启动（改参数不用重新编译，命令行仍可覆盖）
+./build/armor_vision_detect --config config/params.yaml
+./build/armor_vision_detect --config config/params.yaml --max-frames 100
 ```
 
 第二阶段的完整说明、相机参数、坐标约定、测试记录见 [POSE.md](POSE.md)。
+参数文件各字段、优先级、错误处理见 [PARAMS.md](PARAMS.md)。
 
 - 不传参数：按第一阶段的方式跑默认图片 `images/outpost_frame.png`；
 - 图片路径不存在或不是图片：打印「读取图片失败」并返回 `-1`；

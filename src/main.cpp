@@ -1,4 +1,5 @@
 #include "armor_detector.h"
+#include "config.h"
 #include "pose_solver.h"
 #include "validation.h"
 #include "video_pipeline.h"
@@ -42,6 +43,12 @@ struct CommandLine
     std::string detector = "video";  // video | default
     int max_frames = 0;
     std::string codec;           // 覆盖默认编码候选
+
+    // 参数文件路径（--config），以及“命令行是否显式指定过这两项”。
+    // 显式指定时命令行优先于参数文件。
+    std::string config_path;
+    bool calib_explicit = false;
+    bool detector_explicit = false;
 };
 
 void PrintUsage(const char* program)
@@ -54,6 +61,7 @@ void PrintUsage(const char* program)
         << "  " << program << " --validate <视频路径>       # 粗略深度核对 + 敏感性分析\n"
         << "\n"
         << "通用选项:\n"
+        << "  --config <路径>     从 YAML 参数文件读取默认参数（命令行仍可覆盖）\n"
         << "  --calib doc|params  相机参数来源（默认 doc = 姿态解算.md 表格）\n"
         << "  --detector video|default  视频用哪套检测阈值（默认 video = 暗光放宽版）\n"
         << "  --out <路径>        结果视频路径（默认 output/pose/outpost_pose.avi）\n"
@@ -126,10 +134,12 @@ bool ParseArgs(int argc, char** argv, CommandLine* cli)
         else if (arg == "--calib")
         {
             if (!next(&cli->calib)) return false;
+            cli->calib_explicit = true;   // 命令行显式指定，优先级高于参数文件
         }
         else if (arg == "--detector")
         {
             if (!next(&cli->detector)) return false;
+            cli->detector_explicit = true;
         }
         else if (arg == "--out")
         {
@@ -156,6 +166,12 @@ bool ParseArgs(int argc, char** argv, CommandLine* cli)
             std::string value;
             if (!next(&value)) return false;
             cli->max_frames = std::max(0, std::atoi(value.c_str()));
+        }
+        else if (arg == "--config")
+        {
+            // 值在 main 里预扫时已经读过一遍；这里再读一次是为了保持解析规则一致
+            // （缺参数时也要报错），并让 --config 出现在用法说明里。
+            if (!next(&cli->config_path)) return false;
         }
         else if (!arg.empty() && arg[0] == '-')
         {
@@ -308,7 +324,7 @@ void SaveArmorZoom(const cv::Mat& result, const armor_vision::Armor& armor,
     armor_vision::SaveImage(zoom, path);
 }
 
-int RunImageMode(const std::string& path)
+int RunImageMode(const std::string& path, const armor_vision::DetectorParams& detector_params)
 {
     // ---------------------------------------------------------------------
     //  读图 + 检查
@@ -330,10 +346,9 @@ int RunImageMode(const std::string& path)
 
     // ---------------------------------------------------------------------
     //  单帧检测：一张图进去，装甲板列表 + 中间 mask 出来。
-    //  想调阈值只改 DetectorParams 里的默认值（见 include/armor_detector.h）。
+    //  阈值来自参数文件（没给就用 DetectorParams 的默认值）。
     // ---------------------------------------------------------------------
-    const armor_vision::DetectorParams params;
-    const armor_vision::ArmorDetector detector(params);
+    const armor_vision::ArmorDetector detector(detector_params);
 
     const auto start = std::chrono::steady_clock::now();
     const armor_vision::DetectResult result = detector.Detect(img);
@@ -474,20 +489,41 @@ armor_vision::CameraIntrinsics PickCamera(const std::string& name)
     return armor_vision::CameraIntrinsics::FromTaskDoc();
 }
 
-int RunVideoMode(const CommandLine& cli)
+int RunVideoMode(const CommandLine& cli, const armor_vision::ParamFile& params)
 {
     armor_vision::PoseRunOptions options;
     options.video_path = cli.input;
-    options.camera = PickCamera(cli.calib);
-    options.detector = PickDetector(cli.detector);
-    options.max_frames = cli.max_frames;
-    if (!cli.out_video.empty()) options.out_video_path = cli.out_video;
-    if (!cli.csv.empty()) options.csv_path = cli.csv;
-    if (!cli.snapshot_dir.empty()) options.snapshot_dir = cli.snapshot_dir;
+
+    // 相机：YAML 直接给了内参就用它；但命令行 --calib 显式指定时命令行优先。
+    options.camera = (params.has_intrinsics && !cli.calib_explicit) ? params.camera
+                                                                   : PickCamera(cli.calib);
+
+    // 检测阈值：同理，--detector 显式给出时命令行优先。
+    options.detector = (params.has_detector && !cli.detector_explicit) ? params.detector
+                                                                      : PickDetector(cli.detector);
+
+    if (params.has_model) options.model = params.model;
+    if (params.has_suspicious) options.suspicious_reproj_px = params.suspicious_reproj_px;
+    options.snapshot_min_gap = params.snapshot_min_gap;
+    options.max_snapshots = params.max_snapshots;
+
+    options.max_frames = cli.max_frames > 0
+                             ? cli.max_frames
+                             : (params.max_frames > 0 ? params.max_frames : 0);
+
+    // 编码：--codec > 参数文件的 codecs > 代码默认的三连
     if (!cli.codec.empty())
     {
         options.codecs = {cli.codec};
     }
+    else if (!params.codecs.empty())
+    {
+        options.codecs = params.codecs;
+    }
+
+    if (!cli.out_video.empty()) options.out_video_path = cli.out_video;
+    if (!cli.csv.empty()) options.csv_path = cli.csv;
+    if (!cli.snapshot_dir.empty()) options.snapshot_dir = cli.snapshot_dir;
 
     const armor_vision::PoseRunStats stats = armor_vision::RunPoseVideo(options);
     if (!stats.ok)
@@ -498,12 +534,15 @@ int RunVideoMode(const CommandLine& cli)
     return 0;
 }
 
-int RunValidateMode(const CommandLine& cli)
+int RunValidateMode(const CommandLine& cli, const armor_vision::ParamFile& params)
 {
     armor_vision::ValidationOptions options;
     options.video_path = cli.input;
-    options.camera = PickCamera(cli.calib);
-    options.detector = PickDetector(cli.detector);
+    options.camera = (params.has_intrinsics && !cli.calib_explicit) ? params.camera
+                                                                   : PickCamera(cli.calib);
+    options.detector = (params.has_detector && !cli.detector_explicit) ? params.detector
+                                                                      : PickDetector(cli.detector);
+    if (params.has_model) options.model = params.model;
     if (!cli.validation_md.empty()) options.out_md = cli.validation_md;
 
     const armor_vision::ValidationStats stats = armor_vision::RunValidation(options);
@@ -515,11 +554,62 @@ int RunValidateMode(const CommandLine& cli)
     return 0;
 }
 
+// 把参数文件里的“运行项”先灌进 CommandLine，当作默认值；
+// 随后 ParseArgs 会用命令行覆盖它们，所以优先级是：命令行 > 参数文件 > 代码默认值。
+void ApplyParamFile(const armor_vision::ParamFile& file, CommandLine* cli)
+{
+    if (!file.mode.empty())
+    {
+        cli->mode = (file.mode == "video")      ? CommandLine::Mode::Video
+                    : (file.mode == "validate") ? CommandLine::Mode::Validate
+                                                : CommandLine::Mode::Image;
+        // 故意不置 mode_explicit：命令行里的位置参数仍然可以覆盖它，
+        // 保持“命令行 > 参数文件”的一致优先级。
+    }
+    if (!file.input.empty()) cli->input = file.input;
+    if (!file.calib.empty()) cli->calib = file.calib;
+    if (!file.detector_preset.empty()) cli->detector = file.detector_preset;
+    if (!file.out_video.empty()) cli->out_video = file.out_video;
+    if (!file.csv.empty()) cli->csv = file.csv;
+    if (!file.snapshot_dir.empty()) cli->snapshot_dir = file.snapshot_dir;
+    if (!file.validation_md.empty()) cli->validation_md = file.validation_md;
+    if (file.max_frames >= 0) cli->max_frames = file.max_frames;
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
 {
     CommandLine cli;
+
+    // 参数文件必须在正式解析前读进来，才能当“默认值”被命令行覆盖。
+    // 这里先只扫出 --config 后面的路径；缺参数/非法选项仍交给 ParseArgs 报错。
+    std::string config_path;
+    for (int i = 1; i + 1 < argc; ++i)
+    {
+        if (std::string(argv[i]) == "--config")
+        {
+            config_path = argv[i + 1];
+        }
+    }
+
+    armor_vision::ParamFile params;
+    if (!config_path.empty())
+    {
+        std::string error;
+        if (!armor_vision::LoadParamFile(config_path, &params, &error))
+        {
+            std::cerr << error << "\n";
+            return -1;   // 用户明确指定了文件，读不了就停下，不要悄悄用默认值继续跑
+        }
+        for (const std::string& warning : params.warnings)
+        {
+            std::cerr << "警告（参数文件）：" << warning << "\n";
+        }
+        std::cout << "参数文件: " << config_path << "\n";
+        ApplyParamFile(params, &cli);
+    }
+
     if (argc == 1)
     {
         // 保持最朴素的行为不变：不带参数就按第一阶段的方式跑默认图片。
@@ -537,11 +627,12 @@ int main(int argc, char** argv)
             PrintUsage(argv[0]);
             return 0;
         case CommandLine::Mode::Image:
-            return RunImageMode(cli.input);
+            return RunImageMode(cli.input, params.has_detector ? params.detector
+                                                              : armor_vision::DetectorParams{});
         case CommandLine::Mode::Video:
-            return RunVideoMode(cli);
+            return RunVideoMode(cli, params);
         case CommandLine::Mode::Validate:
-            return RunValidateMode(cli);
+            return RunValidateMode(cli, params);
     }
     return -1;
 }

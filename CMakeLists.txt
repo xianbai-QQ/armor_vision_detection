@@ -17,6 +17,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 #    REQUIRED 表示找不到就停下并报错，不要继续。
 find_package(OpenCV REQUIRED)
 
+# 4.1 YAML 参数文件用的库。Ubuntu 安装：sudo apt install libyaml-cpp-dev
+#     REQUIRED = 找不到就停下，避免出现“程序编过了但参数文件功能是空的”。
+find_package(yaml-cpp REQUIRED)
+
 # 5. 生成一个叫 armor_vision_detect 的可执行文件，源码文件要列全。
 #    以后新增 .cpp 要记得加到这里，否则链接时会报「找不到符号」。
 add_executable(armor_vision_detect
@@ -29,6 +33,8 @@ add_executable(armor_vision_detect
     src/pose_solver.cpp
     src/video_pipeline.cpp
     src/validation.cpp
+    # YAML 参数文件
+    src/config.cpp
 )
 
 # 6. 头文件搜索路径（等价于编译时的 -I 参数）。
@@ -43,7 +49,7 @@ target_include_directories(armor_vision_detect PRIVATE
 
 # 7. 链接 OpenCV 的库。编译只是「语法检查」，链接这一步才真正把
 #    imread / inRange / findContours 这些函数的实现拼进来。
-target_link_libraries(armor_vision_detect PRIVATE ${OpenCV_LIBS})
+target_link_libraries(armor_vision_detect PRIVATE ${OpenCV_LIBS} yaml-cpp)
 
 # 8. 编译告警开关。让编译器把可疑写法提示出来：
 #    -Wall   常用告警（未使用变量、可疑比较……）
